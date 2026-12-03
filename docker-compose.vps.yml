@@ -1,0 +1,30 @@
+name: chatgpt2api-v2
+
+services:
+  app:
+    image: ghcr.io/basketikun/chatgpt2api:v2.1.0@sha256:d6298b22eedff811b0791ec024d899490eb9a96bf24a26ed8c285c681a7b920a
+    container_name: chatgpt2api-v2
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:80"
+    volumes:
+      - ./data:/app/data
+      - ./config.yaml:/app/config.yaml
+      - ./web:/app/web:ro
+    environment:
+      PORT: "80"
+      BIND_ADDR: "0.0.0.0"
+      DATABASE_URL: sqlite:///data/chatgpt2api.db
+      TZ: Asia/Shanghai
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - ai-infra
+
+networks:
+  ai-infra:
+    external: true
+    name: ai-infra

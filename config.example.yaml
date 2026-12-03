@@ -1,5 +1,5 @@
 # 认证密钥，调用 API 必须在请求头中携带 Bearer {api-key}
-api-key: chatgpt2api
+api-key: youjianai
 
 # 全局代理地址，留空表示不启用（支持 HTTP/HTTPS/SOCKS5 等）
 proxy: ""
@@ -92,7 +92,7 @@ image:
     # WebDAV 密码
     webdav_password: ""
     # WebDAV 根路径
-    webdav_root_path: chatgpt2api/images
+    webdav_root_path: youjianai/images
     # 图片公开访问基础 URL
     public_base_url: ""
 

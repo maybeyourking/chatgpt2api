@@ -1938,6 +1938,7 @@ const routes = {
   "/overview": { page: "overview", role: ADMIN },
   "/chat": { page: "chat" },
   "/accounts": { page: "accounts", role: ADMIN },
+  "/register": { page: "register", role: ADMIN },
   "/keys": { page: "keys", role: ADMIN },
   "/gallery": { page: "gallery", role: ADMIN },
   "/logs": { page: "logs", role: ADMIN },
@@ -1951,6 +1952,7 @@ const adminNav = [
   { group: "管理" },
   { path: "/overview", label: "概览", icon: "layout-dashboard" },
   { path: "/accounts", label: "号池", icon: "users-round" },
+  { path: "/register", label: "注册", icon: "sparkles" },
   { path: "/keys", label: "密钥", icon: "key-round" },
   { path: "/gallery", label: "图库", icon: "images" },
   { path: "/logs", label: "日志", icon: "scroll-text" },
@@ -1961,28 +1963,12 @@ const adminNav = [
 
 const homeOf = (role) => role === ADMIN ? "/overview" : "/chat";
 
-function parseChangelog(content) {
-  return content.split(/^## /m).slice(1).map((block) => {
-    const [title, ...lines] = block.split("\n");
-    const [version, date = ""] = title.split(" - ");
-    const items = lines.flatMap((line) => {
-      const match = line.match(/^\+ \[(.+?)\] (.+)$/);
-      return match ? [{ type: match[1], content: match[2] }] : [];
-    });
-    return { version, date, items };
-  }).filter((release) => release.items.length);
-}
-
 Alpine.store("app", {
   session: session.get(),
   path: "",
   bare: true,
   navOpen: false,
   version: "",
-  latest: "",
-  releases: [],
-  releasesOpen: false,
-  checking: false,
   get admin() {
     return this.session?.role === ADMIN;
   },
@@ -1991,19 +1977,6 @@ Alpine.store("app", {
   },
   get navItems() {
     return adminNav;
-  },
-  get hasUpdate() {
-    const [latest, current] = [this.latest, this.version].map((value) => value.split(".").map(Number));
-    const index = latest.findIndex((value, position) => value !== current[position]);
-    return Boolean(this.latest) && index >= 0 && latest[index] > current[index];
-  },
-  async openReleases() {
-    this.releasesOpen = true;
-    this.checking = true;
-    const base = "https://raw.githubusercontent.com/basketikun/chatgpt2api/main";
-    const [version, changelog] = await Promise.all([fetch(`${base}/VERSION`).then((r) => r.text()), fetch(`${base}/CHANGELOG.md`).then((r) => r.text())]).finally(() => this.checking = false);
-    this.latest = version.split("\n")[0];
-    this.releases = parseChangelog(changelog);
   },
   logout() {
     session.clear();

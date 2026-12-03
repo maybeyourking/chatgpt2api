@@ -26,3 +26,6 @@ debug
 .claude
 artifacts
 .DS_Store
+
+# 部署前的本地备份（含 config.yaml 等敏感内容，不要入库）
+backups/

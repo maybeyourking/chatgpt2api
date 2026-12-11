@@ -1,0 +1,12 @@
+# Use with docker-compose.warp.yml and --no-deps to reuse the shared proxy services.
+services:
+  app:
+    image: chatgpt2api:wn-image26
+    networks:
+      - default
+      - ai-infra
+
+networks:
+  ai-infra:
+    external: true
+    name: ai-infra

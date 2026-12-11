@@ -156,6 +156,8 @@ export type SettingsConfig = {
   base_url?: string;
   global_system_prompt?: string;
   default_upstream_model_name?: string;
+  image_codex_model?: string;
+  image_codex_image_model?: string;
   default_thinking_effort?: "auto" | "standard" | "extended" | "max";
   sensitive_words?: string[];
   ai_review?: {

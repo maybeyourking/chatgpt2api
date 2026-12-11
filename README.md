@@ -111,6 +111,19 @@ environment:
   - DATABASE_URL=postgresql://user:password@host:5432/dbname
 ```
 
+## 图片模型兼容
+
+图片接口默认使用 `gpt-image-2.6`，继续接受 `gpt-image-2`。Web 线路中的名称是对外别名，上游对话模型由 `default_upstream_model_name` 决定，不能仅凭别名判断实际图片模型版本。
+
+Codex 线路支持 `codex-gpt-image-2.6` 及 `plus-`、`team-`、`pro-` 前缀，并保留旧名称。设置页可配置 `image_codex_model`（默认 `gpt-6-luna`）和 `image_codex_image_model`（默认 `gpt-image-2.6`）；它们分别控制主控模型和图片工具模型，实际可用性取决于账号权限与上游支持。
+
+使用 VPS 现有 `ai-infra` 共享代理网络时，先构建镜像，再只更新主服务（不启动旧代理容器）：
+
+```bash
+docker build -t chatgpt2api:wn-image26 .
+docker compose -f docker-compose.warp.yml -f docker-compose.image26.yml up -d --no-deps --no-build app
+```
+
 ## 功能
 
 ### API 兼容能力

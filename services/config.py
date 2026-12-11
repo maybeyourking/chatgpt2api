@@ -515,6 +515,14 @@ class ConfigStore:
         return str(self.data.get("default_upstream_model_name") or "gpt-5-5").strip()
 
     @property
+    def image_codex_model(self) -> str:
+        return str(self.data.get("image_codex_model") or "gpt-6-luna").strip() or "gpt-6-luna"
+
+    @property
+    def image_codex_image_model(self) -> str:
+        return str(self.data.get("image_codex_image_model") or "gpt-image-2.6").strip() or "gpt-image-2.6"
+
+    @property
     def default_thinking_effort(self) -> str:
         value = str(self.data.get("default_thinking_effort") or "auto").strip().lower()
         return value if value in {"auto", "standard", "extended", "max"} else "auto"
@@ -580,6 +588,8 @@ class ConfigStore:
         data["ai_review"] = self.ai_review
         data["global_system_prompt"] = self.global_system_prompt
         data["default_upstream_model_name"] = self.default_upstream_model_name
+        data["image_codex_model"] = self.image_codex_model
+        data["image_codex_image_model"] = self.image_codex_image_model
         data["default_thinking_effort"] = self.default_thinking_effort
         data["backup"] = self.get_backup_settings()
         data["image_storage"] = self.get_image_storage_settings()

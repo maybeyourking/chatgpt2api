@@ -7,8 +7,6 @@ import re
 import threading
 import time
 
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
@@ -23,7 +21,7 @@ from PIL import Image
 from services.account_service import account_service
 from services.config import config
 from services.proxy_service import proxy_settings
-from utils.helper import UpstreamHTTPError, ensure_ok, iter_sse_payloads, new_uuid, split_image_model
+from utils.helper import WEB_IMAGE_MODELS, UpstreamHTTPError, ensure_ok, iter_sse_payloads, new_uuid, split_image_model
 from utils.log import logger
 from utils.pow import build_legacy_requirements_token, build_proof_token, parse_pow_resources
 from utils.turnstile import solve_turnstile_token
@@ -566,7 +564,7 @@ class OpenAIBackendAPI:
         _, base_model = split_image_model(model)
         if not base_model:
             return "auto", ""
-        if base_model == "gpt-image-2":
+        if base_model in WEB_IMAGE_MODELS:
             upstream_model = config.default_upstream_model_name
         elif base_model == CODEX_IMAGE_MODEL:
             upstream_model = base_model
@@ -577,27 +575,40 @@ class OpenAIBackendAPI:
             return model_name, suffix.lower()
         return upstream_model, self._normalize_thinking_effort(config.default_thinking_effort)
 
-    def _image_headers(self, path: str, requirements: ChatRequirements, conduit_token: str = "", accept: str = "*/*") -> \
+    def _image_headers(self, path: str, requirements: ChatRequirements, conduit_token: str = "", accept: str = "*/*",
+                       trace_id: str = "") -> \
             Dict[str, str]:
         """构造图片链路请求头。"""
         headers = {
             "Content-Type": "application/json",
             "Accept": accept,
             "OpenAI-Sentinel-Chat-Requirements-Token": requirements.token,
+            "X-OAI-MCP-Form-Version": "2",
         }
         if requirements.proof_token:
             headers["OpenAI-Sentinel-Proof-Token"] = requirements.proof_token
         if conduit_token:
             headers["X-Conduit-Token"] = conduit_token
-        if accept == "text/event-stream":
-            headers["X-Oai-Turn-Trace-Id"] = new_uuid()
+        if trace_id or accept == "text/event-stream":
+            headers["X-Oai-Turn-Trace-Id"] = trace_id or new_uuid()
         return self._headers(path, headers)
 
     def _codex_responses_headers(self) -> Dict[str, str]:
-        return {
+        headers = {
             "Authorization": f"Bearer {self.access_token}",
             "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "OpenAI-Beta": "responses=experimental",
+            "originator": "codex_cli_rs",
+            "session_id": new_uuid(),
+            "User-Agent": "codex_cli_rs/0.171.0 (Windows 11; x86_64)",
         }
+        account = account_service.get_account(self.access_token) or {}
+        claims = account_service._decode_jwt_payload(self.access_token).get("https://api.openai.com/auth")
+        account_id = account.get("account_id") or (claims.get("chatgpt_account_id") if isinstance(claims, dict) else None)
+        if account_id:
+            headers["ChatGPT-Account-ID"] = str(account_id)
+        return headers
 
     def _ensure_codex_source_account(self) -> None:
         account = account_service.get_account(self.access_token)
@@ -717,60 +728,36 @@ class OpenAIBackendAPI:
     @staticmethod
     def _iter_codex_response_events(raw: Any) -> Iterator[Dict[str, Any]]:
         content_type = str(raw.headers.get("content-type") or "").lower()
-        text = raw.read().decode("utf-8", "replace")
-        status_code = getattr(raw, "status", None)
-        parse_errors: list[str] = []
-        events: list[Dict[str, Any]] = []
-        if "application/json" in content_type:
-            try:
-                data = json.loads(text)
-                if isinstance(data, dict):
-                    events.append(data)
-            except Exception as exc:
-                parse_errors.append(str(exc))
-        else:
-            lines: list[str] = []
-            for line in text.splitlines() + [""]:
-                if not line:
-                    if lines:
-                        payload_text = "\n".join(lines).strip()
-                        if payload_text and payload_text != "[DONE]":
-                            try:
-                                data = json.loads(payload_text)
-                            except Exception as exc:
-                                parse_errors.append(str(exc))
-                                data = None
-                            if isinstance(data, dict):
-                                events.append(data)
-                        lines = []
-                elif line.startswith("data:"):
-                    lines.append(line[5:].lstrip())
 
-        event_types: Dict[str, int] = {}
-        image_result_lengths: list[int] = []
-        for event in events:
-            event_type = str(event.get("type") or "<missing>")
-            event_types[event_type] = event_types.get(event_type, 0) + 1
-            image_result_lengths.extend(OpenAIBackendAPI._codex_event_image_result_lengths(event))
-        logger.info({
-            "event": "codex_responses_response_debug",
-            "status_code": status_code,
-            "content_type": content_type,
-            "response_text_len": len(text),
-            "event_count": len(events),
-            "event_types": event_types,
-            "image_result_lengths": image_result_lengths[:10],
-            "parse_error_count": len(parse_errors),
-            "parse_errors": parse_errors[:5],
-            "event_summaries": [OpenAIBackendAPI._codex_event_summary(event) for event in events[:30]],
-            "event_previews": [
-                OpenAIBackendAPI._codex_body_preview(event, 1500)
-                for event in events[:10]
-            ] if not image_result_lengths else [],
-            "body_preview": text[:1000] if not events else "",
-        })
-        for event in events:
-            yield event
+        def checked(data: Any) -> Dict[str, Any]:
+            if not isinstance(data, dict):
+                raise RuntimeError("invalid Codex response event")
+            event_type = str(data.get("type") or "")
+            if data.get("error") or "error" in event_type or event_type in {"response.failed", "response.incomplete"}:
+                response = data.get("response") or {}
+                error = data.get("error") or (response.get("error") if isinstance(response, dict) else None) or data
+                message = error.get("message") or error.get("code") if isinstance(error, dict) else str(error)
+                raise RuntimeError(f"Codex image generation failed: {message or event_type}")
+            return data
+
+        if "application/json" in content_type:
+            yield checked(raw.json())
+            return
+        lines: list[str] = []
+        for line in raw.iter_lines():
+            line = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
+            line = line.rstrip("\r\n")
+            if not line:
+                if lines:
+                    payload = "\n".join(lines)
+                    lines = []
+                    if payload == "[DONE]":
+                        return
+                    yield checked(json.loads(payload))
+            elif line.startswith("data:"):
+                lines.append(line[5:].lstrip())
+        if lines and "\n".join(lines) != "[DONE]":
+            yield checked(json.loads("\n".join(lines)))
 
     def iter_codex_image_response_events(
             self,
@@ -784,27 +771,22 @@ class OpenAIBackendAPI:
         self._ensure_codex_source_account()
         path = "/backend-api/codex/responses"
         payload = {
-            "model": CODEX_RESPONSES_MODEL,
+            "model": config.image_codex_model,
             "instructions": CODEX_RESPONSES_INSTRUCTIONS,
             "store": False,
             "input": self._codex_image_input(prompt, images or []),
             "tools": [{
                 "type": "image_generation",
-                "model": "gpt-image-2",
+                "model": config.image_codex_image_model,
                 "action": "edit" if images else "generate",
                 "size": str(size or "1024x1024"),
                 "quality": str(quality or "auto"),
                 "output_format": "png",
             }],
             "tool_choice": {"type": "image_generation"},
+            "parallel_tool_calls": False,
             "stream": True,
         }
-        request = urllib.request.Request(
-            self.base_url + path,
-            json.dumps(payload).encode(),
-            self._codex_responses_headers(),
-            method="POST",
-        )
         account = account_service.get_account(self.access_token) or {}
         token_payload = account_service._decode_jwt_payload(self.access_token)
         auth_claim = token_payload.get("https://api.openai.com/auth")
@@ -813,7 +795,7 @@ class OpenAIBackendAPI:
         logger.info({
             "event": "codex_responses_request_debug",
             "url": self.base_url + path,
-            "transport": "urllib.request",
+            "transport": "curl_cffi",
             "timeout_secs": 1200,
             "account_email": str(account.get("email") or "").strip(),
             "source_type": str(account.get("source_type") or "").strip(),
@@ -846,54 +828,48 @@ class OpenAIBackendAPI:
                 if key.lower() != "authorization"
             },
         })
+        response = self.session.post(
+            self.base_url + path, json=payload, headers=self._codex_responses_headers(),
+            stream=True, timeout=1200,
+        )
         try:
-            with urllib.request.urlopen(request, timeout=1200) as raw:
-                yield from self._iter_codex_response_events(raw)
-        except urllib.error.HTTPError as error:
-            body_text = error.read().decode("utf-8", "replace")
-            body: Any = body_text
-            try:
-                body = json.loads(body_text)
-            except Exception:
-                pass
-            self._log_codex_response_failure(path, error.code, error.headers, payload, body)
-            retry_after_header = error.headers.get("Retry-After") if error.headers else None
-            retry_after = int(retry_after_header) if str(retry_after_header or "").isdigit() else None
-            raise UpstreamHTTPError(path, error.code, body, retry_after=retry_after) from error
+            ensure_ok(response, path)
+            yield from self._iter_codex_response_events(response)
+        finally:
+            response.close()
 
-    def _prepare_image_conversation(self, prompt: str, requirements: ChatRequirements, model: str) -> str:
+    def _prepare_image_conversation(self, prompt: str, requirements: ChatRequirements, model: str,
+                                    references: Optional[list[Dict[str, Any]]] = None, trace_id: str = "") -> str:
         """为图片生成准备 conduit token。"""
         path = "/backend-api/f/conversation/prepare"
-        upstream_model, thinking_effort = self._image_model_settings(model)
+        upstream_model, _ = self._image_model_settings(model)
         payload = {
             "action": "next",
-            "fork_from_shared_post": False,
-            "parent_message_id": new_uuid(),
+            "parent_message_id": "client-created-root",
             "model": upstream_model,
-            "client_prepare_state": "success",
+            "client_prepare_state": "sent",
             "timezone_offset_min": -480,
             "timezone": "Asia/Shanghai",
-            "conversation_mode": {"kind": "primary_assistant"},
             "system_hints": ["picture_v2"],
-            "partial_query": {
-                "id": new_uuid(),
-                "author": {"role": "user"},
-                "content": {"content_type": "text", "parts": [prompt]},
-            },
-            "supports_buffering": True,
-            "supported_encodings": ["v1"],
-            "client_contextual_info": {"app_name": "chatgpt.com"},
+            "is_do_not_remember": False,
+            "local_function_names": ["local.continue_in_work"],
+            "client_prepare_dispatch": "debounced",
+            "client_prepare_source": "composer_editor_state",
         }
-        if thinking_effort:
-            payload["thinking_effort"] = thinking_effort
+        if references:
+            payload["attachment_mime_types"] = list(dict.fromkeys(item["mime_type"] for item in references))
+            upload_ids = list(dict.fromkeys(item["file_id"] for item in references))
+            # The upstream preflight rejects three or more upload IDs; messages retain all attachments.
+            if len(upload_ids) <= 2:
+                payload["prepare_image_upload_ids"] = upload_ids
         response = self.session.post(
             self.base_url + path,
-            headers=self._image_headers(path, requirements),
+            headers=self._image_headers(path, requirements, trace_id=trace_id),
             json=payload,
             timeout=60,
         )
         ensure_ok(response, path)
-        return response.json().get("conduit_token", "")
+        return response.json().get("conduit_token") or ""
 
     def _decode_image_base64(self, image: str) -> bytes:
         """把 base64 图片字符串或本地路径解码成二进制。"""
@@ -970,7 +946,8 @@ class OpenAIBackendAPI:
         }
 
     def _start_image_generation(self, prompt: str, requirements: ChatRequirements, conduit_token: str, model: str,
-                                references: Optional[list[Dict[str, Any]]] = None) -> requests.Response:
+                                references: Optional[list[Dict[str, Any]]] = None,
+                                image_settings: Optional[Dict[str, Any]] = None, trace_id: str = "") -> requests.Response:
         """启动图片生成或编辑的 SSE 请求。"""
         upstream_model, thinking_effort = self._image_model_settings(model)
         references = references or []
@@ -991,6 +968,8 @@ class OpenAIBackendAPI:
             "system_hints": ["picture_v2"],
             "serialization_metadata": {"custom_symbol_offsets": []},
         }
+        if image_settings:
+            metadata["image_generation_settings"] = image_settings
         if references:
             metadata["attachments"] = [{
                 "id": item["file_id"],
@@ -1001,6 +980,7 @@ class OpenAIBackendAPI:
                 "height": item["height"],
             } for item in references]
         payload = {
+            "turn_attribution": {"turn_trigger": "composer"},
             "action": "next",
             "messages": [{
                 "id": new_uuid(),
@@ -1009,35 +989,29 @@ class OpenAIBackendAPI:
                 "content": content,
                 "metadata": metadata,
             }],
-            "parent_message_id": new_uuid(),
+            "parent_message_id": "client-created-root",
             "model": upstream_model,
-            "client_prepare_state": "sent",
+            "client_prepare_state": "success",
             "timezone_offset_min": -480,
             "timezone": "Asia/Shanghai",
-            "conversation_mode": {"kind": "primary_assistant"},
-            "enable_message_followups": True,
+            "is_do_not_remember": False,
+            "local_function_names": ["local.continue_in_work"],
+            "genui_state_snapshots": [],
             "system_hints": ["picture_v2"],
-            "supports_buffering": True,
             "supported_encodings": ["v1"],
             "client_contextual_info": {
-                "is_dark_mode": False,
-                "time_since_loaded": 1200,
-                "page_height": 1072,
-                "page_width": 1724,
-                "pixel_ratio": 1.2,
-                "screen_height": 1440,
-                "screen_width": 2560,
                 "app_name": "chatgpt.com",
+                "app_surface": "codex_browser",
+                "has_web_push_capabilities": True,
+                "web_push_notification_permission": "default",
             },
-            "paragen_cot_summary_display_override": "allow",
-            "force_parallel_switch": "auto",
         }
         if thinking_effort:
             payload["thinking_effort"] = thinking_effort
         path = "/backend-api/f/conversation"
         response = self.session.post(
             self.base_url + path,
-            headers=self._image_headers(path, requirements, conduit_token, "text/event-stream"),
+            headers=self._image_headers(path, requirements, conduit_token, "text/event-stream", trace_id),
             json=payload,
             timeout=300,
             stream=True,
@@ -2563,10 +2537,11 @@ class OpenAIBackendAPI:
             images: Optional[list[str]] = None,
             system_hints: Optional[list[str]] = None,
             thinking_effort: str = "",
+            image_settings: Optional[Dict[str, Any]] = None,
     ) -> Iterator[str]:
         system_hints = system_hints or []
         if "picture_v2" in system_hints:
-            yield from self._stream_picture_conversation(prompt, model, images or [])
+            yield from self._stream_picture_conversation(prompt, model, images or [], image_settings)
             return
 
         normalized = messages or [{"role": "user", "content": prompt}]
@@ -2600,6 +2575,7 @@ class OpenAIBackendAPI:
             prompt: str,
             model: str,
             images: list[str],
+            image_settings: Optional[Dict[str, Any]] = None,
     ) -> Iterator[str]:
         if not self.access_token:
             raise RuntimeError("access_token is required for image endpoints")
@@ -2610,9 +2586,10 @@ class OpenAIBackendAPI:
         self._report_progress("getting_token")
         requirements = self._get_chat_requirements()
         self._report_progress("preparing_conversation")
-        conduit_token = self._prepare_image_conversation(prompt, requirements, model)
+        trace_id = new_uuid()
+        conduit_token = self._prepare_image_conversation(prompt, requirements, model, references, trace_id)
         self._report_progress("starting_generation")
-        response = self._start_image_generation(prompt, requirements, conduit_token, model, references)
+        response = self._start_image_generation(prompt, requirements, conduit_token, model, references, image_settings, trace_id)
         self._report_progress("generating")
         yield from self._iter_sse_payloads_capped(response, float(config.image_poll_timeout_secs))
 

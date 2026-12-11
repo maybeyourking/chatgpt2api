@@ -17,6 +17,7 @@ from services.image_storage_service import image_storage_service
 from services.openai_backend_api import ImageContentPolicyError, ImagePollTimeoutError, OpenAIBackendAPI
 from utils.helper import (
     IMAGE_MODELS,
+    image_generation_settings,
     extract_image_from_message_content,
     is_codex_image_model,
     is_supported_image_model,
@@ -702,6 +703,7 @@ def conversation_events(
         images=images if image_model else None,
         system_hints=["picture_v2"] if image_model else None,
         thinking_effort=thinking_effort if not image_model else "",
+        image_settings=image_generation_settings(size) if image_model else None,
     )
     yield from iter_conversation_payloads(payloads, history_text, history_messages)
 
@@ -1244,7 +1246,7 @@ def stream_image_outputs(
 
 def _codex_response_images(value: Any) -> list[str]:
     if isinstance(value, dict):
-        if value.get("type") == "image_generation_call" and isinstance(value.get("result"), str):
+        if value.get("type") in {"image_generation_call", "image_generation"} and isinstance(value.get("result"), str):
             result = value["result"].strip()
             if result:
                 return [result.split(",", 1)[1] if result.startswith("data:image/") else result]
@@ -1266,12 +1268,22 @@ def stream_codex_image_outputs(
         index: int = 1,
         total: int = 1,
 ) -> Iterator[ImageOutput]:
-    images = _codex_response_images(list(backend.iter_codex_image_response_events(
+    events = backend.iter_codex_image_response_events(
         prompt=request.prompt,
         images=request.images or [],
         size=request.size,
         quality=request.quality,
-    )))
+    )
+    images: list[str] = []
+    try:
+        for event in events:
+            images = list(dict.fromkeys(_codex_response_images(event)))
+            if images:
+                break
+    finally:
+        close = getattr(events, "close", None)
+        if callable(close):
+            close()
     if not images:
         raise ImageGenerationError("No image result found in response")
     data = format_image_result(

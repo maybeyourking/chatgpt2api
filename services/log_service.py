@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import itertools
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -196,7 +197,11 @@ def _image_error_response(exc: Exception) -> JSONResponse:
             429,
         )
     if hasattr(exc, "to_openai_error") and hasattr(exc, "status_code"):
-        return JSONResponse(status_code=int(exc.status_code), content=exc.to_openai_error())
+        response = JSONResponse(status_code=int(exc.status_code), content=exc.to_openai_error())
+        retry_at = getattr(exc, "retry_at", None)
+        if retry_at and (seconds := math.ceil(retry_at - time.time())) > 0:
+            response.headers["Retry-After"] = str(seconds)
+        return response
     return openai_error_response(message, 502)
 
 

@@ -12,6 +12,7 @@ from services.config import DATA_DIR, config
 from services.content_filter import request_text
 from services.log_service import LOG_TYPE_CALL, log_service
 from services.protocol import openai_v1_image_edit, openai_v1_image_generations
+from services.protocol.conversation import ImageGenerationError, public_image_error_message
 
 TASK_STATUS_QUEUED = "queued"
 TASK_STATUS_RUNNING = "running"
@@ -80,7 +81,10 @@ def _public_task(task: dict[str, Any]) -> dict[str, Any]:
         item["usage"] = task.get("usage")
     if task.get("error"):
         item["error"] = task.get("error")
-    if task.get("progress"):
+        for field in ("error_code", "retry_at"):
+            if task.get(field):
+                item[field] = task[field]
+    if task.get("progress") and task.get("status") in UNFINISHED_STATUSES:
         item["progress"] = task.get("progress")
     if task.get("duration_ms") is not None:
         item["duration_ms"] = task.get("duration_ms")
@@ -251,9 +255,8 @@ class ImageTaskService:
         self._update_task(key, status=TASK_STATUS_RUNNING, error="")
         # 创建进度回调，每个步骤完成后更新任务状态
         def progress_callback(step: str) -> None:
-            if step == "image_stream_resolve_start":
-                self._update_task(key, started_ts=time.time())
-            self._update_task(key, progress=step)
+            updates = {"started_ts": time.time()} if step == "image_stream_resolve_start" else {}
+            self._update_task(key, progress=step, **updates)
         # 将进度回调添加到 payload 中（handler 会提取并传递给 ConversationRequest）
         payload_with_progress = {**payload, "progress_callback": progress_callback}
         try:
@@ -268,7 +271,7 @@ class ImageTaskService:
                 if upstream:
                     message = upstream
                 else:
-                    message = "号池中没有可用账号或所有账号均被限流，请检查号池状态（账号额度、是否被封禁、是否到达生图上限）"
+                    message = "未收到图片结果，请稍后重试。"
                 error = RuntimeError(message)
                 if account_email:
                     setattr(error, "account_email", account_email)
@@ -287,11 +290,13 @@ class ImageTaskService:
                 account_email=account_email,
             )
         except Exception as exc:
-            error_message = str(exc) or "image task failed"
+            error_message = public_image_error_message(str(exc) or "image task failed")
             account_email = _clean(getattr(exc, "account_email", ""))
             conversation_id = _clean(getattr(exc, "conversation_id", ""))
             duration_ms = int((time.time() - started) * 1000)
             self._update_task(key, status=TASK_STATUS_ERROR, error=error_message, data=[],
+                              error_code=exc.code if isinstance(exc, ImageGenerationError) else None,
+                              retry_at=exc.retry_at if isinstance(exc, ImageGenerationError) else None,
                               duration_ms=duration_ms,
                               **({"conversation_id": conversation_id} if conversation_id else {}))
             self._log_call(
@@ -401,6 +406,9 @@ class ImageTaskService:
             error = _clean(item.get("error"))
             if error:
                 task["error"] = error
+                for field in ("error_code", "retry_at"):
+                    if item.get(field):
+                        task[field] = item[field]
             tasks[_task_key(owner, task_id)] = task
         return tasks
 

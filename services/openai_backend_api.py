@@ -273,11 +273,13 @@ class OpenAIBackendAPI:
         return headers
 
     @staticmethod
-    def _extract_quota_and_restore_at(limits_progress: list[Any]) -> tuple[int, str | None]:
+    def _extract_quota_and_restore_at(limits_progress: list[Any]) -> tuple[int | None, str | None]:
         for item in limits_progress:
             if isinstance(item, dict) and item.get("feature_name") == "image_gen":
-                return int(item.get("remaining") or 0), str(item.get("reset_after") or "") or None
-        return 0, None
+                remaining = str(item.get("remaining")).strip()
+                if remaining.isascii() and remaining.isdecimal() and len(remaining) <= 18:
+                    return int(remaining), str(item.get("reset_after") or "") or None
+        return None, None
 
     def _raise_on_error(self, response: Any, path: str) -> None:
         if response.status_code == 401:
@@ -355,7 +357,8 @@ class OpenAIBackendAPI:
             "email": me_payload.get("email"),
             "user_id": me_payload.get("id"),
             "type": plan_type,
-            "quota": quota,
+            "quota": quota if quota is not None else 0,
+            "image_quota_unknown": quota is None,
             "limits_progress": limits_progress,
             "default_model_slug": init_payload.get("default_model_slug"),
             "restore_at": restore_at,

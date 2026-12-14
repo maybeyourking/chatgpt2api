@@ -11,7 +11,7 @@ from typing import Any, Iterable, Iterator
 
 import tiktoken
 
-from services.account_service import account_service
+from services.account_service import ImageAvailabilityError, account_service
 from services.config import config
 from services.image_storage_service import image_storage_service
 from services.openai_backend_api import ImageContentPolicyError, ImagePollTimeoutError, OpenAIBackendAPI
@@ -21,6 +21,7 @@ from utils.helper import (
     extract_image_from_message_content,
     is_codex_image_model,
     is_supported_image_model,
+    UpstreamHTTPError,
     split_image_model,
 )
 from utils.image_tokens import count_image_content_tokens
@@ -37,6 +38,7 @@ class ImageGenerationError(Exception):
         param: str | None = None,
         account_email: str = "",
         conversation_id: str = "",
+        retry_at: float | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -45,6 +47,7 @@ class ImageGenerationError(Exception):
         self.param = param
         self.account_email = account_email
         self.conversation_id = conversation_id
+        self.retry_at = retry_at
 
     def to_openai_error(self) -> dict[str, Any]:
         error_dict = {
@@ -103,6 +106,38 @@ def is_connection_timeout_error(message: str) -> bool:
         or "read timed out" in text
         or "connect timeout" in text
     )
+
+
+def is_image_quota_error(exc: Exception) -> bool:
+    if isinstance(exc, UpstreamHTTPError):
+        if exc.status_code != 429:
+            return False
+        values: list[str] = []
+
+        def collect(value: Any) -> None:
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if str(key).lower() in {"code", "type", "message", "detail", "error"}:
+                        collect(child)
+            elif isinstance(value, list):
+                for child in value:
+                    collect(child)
+            elif isinstance(value, str):
+                values.append(value.lower())
+
+        collect(exc.body)
+        detail = " ".join(values)
+        return any(marker in detail for marker in (
+            "insufficient_quota", "rate_limit_exceeded", "usage limit", "quota exceeded",
+            "image generation limit", "额度不足", "达到上限", "已达上限",
+        ))
+    if isinstance(exc, ImageGenerationError):
+        return exc.code in {"insufficient_quota", "rate_limit_exceeded"}
+    detail = str(getattr(exc, "task_error", "") or "").lower()
+    return any(marker in detail for marker in (
+        "insufficient_quota", "rate_limit_exceeded", "usage limit", "quota exceeded",
+        "额度不足", "达到上限", "已达上限",
+    ))
 
 
 def image_stream_error_message(message: str) -> str:
@@ -1322,7 +1357,41 @@ def _generate_single_image(
     tls_retry_count = 0
     conn_timeout_retry_count = 0
     poll_timeout_retry_count = 0
+    quota_refresh_tokens: set[str] = set()
+    quota_refresh_attempted = False
     account_email = ""
+
+    def refresh_quota_after_error(access_token: str, email: str, exc: Exception, emitted: bool) -> bool:
+        nonlocal quota_refresh_attempted
+        if emitted or access_token in quota_refresh_tokens or not is_image_quota_error(exc):
+            return False
+        quota_refresh_tokens.add(access_token)
+        refreshed = account_service.refresh_image_accounts_on_demand(
+            access_tokens=[access_token],
+            progress_callback=request.progress_callback,
+        )
+        logger.info({
+            "event": "image_quota_on_demand_refresh",
+            "account_email": email,
+            "attempted": refreshed.get("attempted", 0),
+            "refreshed": refreshed.get("refreshed", 0),
+            "errors": len(refreshed.get("errors") or []),
+        })
+        quota_refresh_attempted = bool(refreshed.get("attempted") or refreshed.get("waited"))
+        return quota_refresh_attempted
+
+    def quota_error() -> ImageGenerationError:
+        message = (
+            "已刷新当前账户信息，但上游仍报告生图额度不足，请稍后重试。"
+            if quota_refresh_attempted else "当前生图额度不足，请稍后重试。"
+        )
+        return ImageGenerationError(
+            message,
+            status_code=429,
+            error_type="insufficient_quota",
+            code="insufficient_quota",
+            account_email=account_email,
+        )
 
     while True:
         try:
@@ -1334,7 +1403,25 @@ def _generate_single_image(
                 plan_type=plan_type,
                 source_type="codex" if codex_model else None,
                 plan_types=("plus", "team", "pro") if codex_model and not plan_type else None,
+                progress_callback=request.progress_callback,
             )
+        except ImageAvailabilityError as exc:
+            exhausted = exc.code == "insufficient_quota"
+            message = str(exc)
+            if quota_refresh_attempted:
+                if exhausted:
+                    message = "已刷新当前账户信息，但当前生图额度仍不足，请稍后重试。"
+                elif exc.code == "image_unavailable":
+                    message = "已刷新当前账户信息，但当前仍无可用生图账号，请稍后重试。"
+                else:
+                    message = "已尝试刷新当前账户信息，但暂时无法确认可用额度，请稍后重试。"
+            raise ImageGenerationError(
+                message,
+                status_code=429 if exhausted else 503,
+                error_type="insufficient_quota" if exhausted else "server_error",
+                code=exc.code,
+                retry_at=exc.retry_at,
+            ) from exc
         except RuntimeError as exc:
             raise ImageGenerationError(str(exc) or "image generation failed", account_email=account_email) from exc
 
@@ -1404,6 +1491,10 @@ def _generate_single_image(
             account_service.mark_image_result(token, False)
             if account_email:
                 setattr(exc, "account_email", account_email)
+            if refresh_quota_after_error(token, account_email, exc, emitted_for_token):
+                continue
+            if is_image_quota_error(exc):
+                raise quota_error() from exc
             # 轮询超时：换账号重试
             if not emitted_for_token:
                 poll_timeout_retry_count += 1
@@ -1448,6 +1539,10 @@ def _generate_single_image(
             if account_email and not getattr(exc, "account_email", ""):
                 exc.account_email = account_email
             error_text = str(exc)
+            if refresh_quota_after_error(token, account_email, exc, emitted_for_token):
+                continue
+            if is_image_quota_error(exc) and quota_refresh_attempted:
+                raise quota_error() from exc
             # 如果是模型返回文本而非图片，尝试换账号重试
             if is_model_text_reply_instead_of_image(error_text) and not emitted_for_token:
                 text_reply_retry_count += 1
@@ -1495,6 +1590,10 @@ def _generate_single_image(
                 "error": last_error,
                 "index": index,
             })
+            if refresh_quota_after_error(token, account_email, exc, emitted_for_token):
+                continue
+            if is_image_quota_error(exc):
+                raise quota_error() from exc
             if not emitted_for_token and is_token_invalid_error(last_error):
                 refreshed_token = account_service.refresh_access_token(token, force=True, event="image_stream")
                 if refreshed_token and refreshed_token != token:
@@ -1619,6 +1718,13 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
                 })
 
     if not emitted:
+        if errors and all(
+            isinstance(exc, ImageGenerationError) and exc.code in ImageAvailabilityError.messages
+            for exc in errors.values()
+        ):
+            # A partial check failure cannot establish that every request exhausted quota.
+            ordered = [errors[i] for i in sorted(errors)]
+            raise next((exc for exc in ordered if exc.code != "insufficient_quota"), ordered[0])
         if not last_error:
             last_error = "no account in the pool could generate images — check account quota and rate-limit status"
         raise ImageGenerationError(image_stream_error_message(last_error), conversation_id="")

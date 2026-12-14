@@ -18,6 +18,7 @@ export type StoredImage = {
   status?: "loading" | "success" | "error";
   taskStatus?: "queued" | "running";
   progress?: string;
+  quotaRetryAt?: number;
   b64_json?: string;
   url?: string;
   revised_prompt?: string;

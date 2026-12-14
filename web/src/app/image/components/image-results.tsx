@@ -84,6 +84,43 @@ async function downloadStoredImage(image: StoredImage, index: number) {
   URL.revokeObjectURL(url);
 }
 
+function QuotaNotice({ retryAt, onRetry }: { retryAt: number; onRetry: () => void }) {
+  const [now, setNow] = useState(() => Date.now());
+  const [dismissed, setDismissed] = useState(false);
+  const seconds = Math.ceil((retryAt - now) / 1000);
+  const counting = !dismissed && seconds > 0 && seconds <= 120;
+
+  useEffect(() => {
+    if (seconds <= 0 || dismissed) return;
+    const delay = counting ? 1000 : Math.min((seconds - 120) * 1000, 86_400_000);
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [counting, dismissed, seconds]);
+
+  const expected = new Date(retryAt).toLocaleString("zh-CN", {
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+  return (
+    <div className="flex min-h-28 flex-col items-center justify-center gap-2 bg-amber-50 px-2 py-3 text-center text-xs text-amber-900 sm:text-sm">
+      <Clock3 className="size-4" aria-hidden />
+      <span className="tabular-nums">
+        {dismissed ? "已取消倒计时，请稍后重试。" : seconds <= 0 ? "已到预计恢复时间，可以重试。" : counting
+          ? `当前生图额度不足，预计 ${seconds} 秒后恢复。`
+          : `生图额度不足，预计 ${expected} 恢复。`}
+      </span>
+      {counting ? (
+        <button type="button" className="underline underline-offset-4" onClick={() => setDismissed(true)}>
+          取消倒计时
+        </button>
+      ) : (
+        <button type="button" className="inline-flex items-center gap-1 font-medium" onClick={onRetry}>
+          <RotateCcw className="size-3.5" /> 重新生成这一张
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function ImageResults({
   selectedConversation,
   onOpenLightbox,
@@ -306,6 +343,16 @@ export function ImageResults({
                       }
 
                       if (image.status === "error") {
+                        if (image.quotaRetryAt) {
+                          return (
+                            <div key={image.id} className="break-inside-avoid overflow-hidden rounded-lg border border-amber-200">
+                              <QuotaNotice
+                                retryAt={image.quotaRetryAt}
+                                onRetry={() => void onRetryImage(selectedConversation.id, turn.id, image.id)}
+                              />
+                            </div>
+                          );
+                        }
                         const isTimeoutError = image.error?.includes("超时") && image.taskId;
                         return (
                           <div key={image.id} className="break-inside-avoid">
@@ -368,7 +415,7 @@ export function ImageResults({
                         <div key={image.id} className="break-inside-avoid">
                           <div
                             className={cn(
-                              "overflow-hidden rounded-xl border border-stone-200/80 bg-stone-100/80 relative",
+                              "min-h-32 overflow-hidden rounded-xl border border-stone-200/80 bg-stone-100/80 relative sm:min-h-48",
                               turn.ratio === "1:1" && "aspect-square",
                               turn.ratio === "16:9" && "aspect-video",
                               turn.ratio === "9:16" && "aspect-[9/16]",
@@ -456,7 +503,10 @@ function getTurnStatusLabel(status: ImageTurnStatus) {
 }
 
 const PROGRESS_LABELS: Record<string, string> = {
-  getting_account: "确认可用账号",
+  getting_account: "正在检查生图额度",
+  checking_quota: "正在向上游确认额度",
+  refreshing_quota: "额度不足，正在刷新账户信息",
+  waiting_capacity: "当前请求较多，正在排队",
   uploading: "上传图片",
   bootstrapping: "预热首页",
   getting_token: "获取 token",

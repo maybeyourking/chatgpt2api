@@ -101,6 +101,7 @@ function formatCompact(value: number) {
 }
 
 function formatQuota(account: Account) {
+  if (account.image_quota_unknown) return "未知";
   return String(Math.max(0, account.quota));
 }
 
@@ -1138,10 +1139,12 @@ function AccountsPageContent() {
                         <td className="px-4 py-3 text-xs leading-5 text-stone-500">
                           {(() => {
                             const restore = formatRestoreAt(account.restore_at);
+                            const nextCheck = formatRestoreAt(account.next_quota_check_at);
                             return (
                               <div className="space-y-0.5">
                                 {restore.relative ? <div className="font-medium text-stone-700">{restore.relative}</div> : null}
                                 <div>{restore.absolute}</div>
+                                {account.next_quota_check_at ? <div>下次检查：{nextCheck.absolute}</div> : null}
                               </div>
                             );
                           })()}

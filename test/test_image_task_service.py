@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from services.image_task_service import ImageTaskService
+from services.protocol.conversation import ImageGenerationError
 
 
 OWNER = {"id": "owner-1", "name": "Owner", "role": "admin"}
@@ -26,6 +27,23 @@ def wait_for_task(service: ImageTaskService, identity: dict[str, object], task_i
 
 
 class ImageTaskServiceTests(unittest.TestCase):
+    def test_quota_error_survives_reload_without_stale_progress(self):
+        retry_at = time.time() + 90
+
+        def handler(payload):
+            payload["progress_callback"]("checking_quota")
+            raise ImageGenerationError("额度不足", status_code=429, code="insufficient_quota", retry_at=retry_at)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "tasks.json"
+            service = self.make_service(path, handler)
+            service.submit_generation(OWNER, client_task_id="limit", prompt="test", model="gpt-image-2.6", size=None)
+            task = wait_for_task(service, OWNER, "limit", "error")
+            self.assertEqual(task["error_code"], "insufficient_quota")
+            self.assertEqual(task["retry_at"], retry_at)
+            self.assertNotIn("progress", task)
+            self.assertEqual(self.make_service(path).list_tasks(OWNER, ["limit"])["items"], [task])
+
     def make_service(self, path: Path, handler=None) -> ImageTaskService:
         return ImageTaskService(
             path,

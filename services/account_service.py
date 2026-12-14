@@ -5,6 +5,7 @@ import json
 import secrets
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,6 +22,21 @@ from services.storage.base import StorageBackend
 from utils.helper import anonymize_token
 
 
+class ImageAvailabilityError(RuntimeError):
+    messages = {
+        "insufficient_quota": "当前生图额度不足，请稍后重试。",
+        "quota_unknown": "暂时无法确认生图额度，请稍后重试。",
+        "quota_check_failed": "生图额度查询失败，请稍后重试。",
+        "image_unavailable": "当前模型暂不可用，请稍后重试。",
+        "image_busy": "生图请求较多，请稍后重试。",
+    }
+
+    def __init__(self, code: str, retry_at: float | None = None):
+        super().__init__(self.messages[code])
+        self.code = code
+        self.retry_at = retry_at
+
+
 class AccountService:
     """账号池服务，使用 token -> account 的 dict 保存账号。"""
 
@@ -31,6 +47,12 @@ class AccountService:
     _REFRESH_TOKEN_KEEPALIVE_ERROR_BACKOFF_SECONDS = 6 * 60 * 60
     _REFRESH_TOKEN_KEEPALIVE_BATCH_SIZE = 3
     _TOKEN_REFRESH_ERROR_BACKOFF_SECONDS = 5 * 60
+    _IMAGE_ON_DEMAND_REFRESH_COOLDOWN_SECONDS = 60
+    _IMAGE_ON_DEMAND_REFRESH_WAIT_SECONDS = 30
+    _IMAGE_REMOTE_INFO_CACHE_SECONDS = 5
+    _QUOTA_CHECK_BACKOFF_SECONDS = (30 * 60, 2 * 60 * 60, 6 * 60 * 60)
+    _QUOTA_RESTORE_JITTER_MIN_SECONDS = 60
+    _QUOTA_RESTORE_JITTER_MAX_SECONDS = 5 * 60
     _OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
     _OAUTH_CLIENT_ID = "app_2SKx67EdpoN0G6j64rFvigXD"
     _OAUTH_USER_AGENT = (
@@ -54,6 +76,9 @@ class AccountService:
         self._index = 0
         self._accounts = self._load_accounts()
         self._image_inflight: dict[str, int] = {}
+        self._image_refresh_inflight: set[str] = set()
+        self._image_refresh_last: dict[str, float] = {}
+        self._image_info_verified_at: dict[str, float] = {}
         self._token_aliases: dict[str, str] = {}
         self._cumulative_total = self._load_cumulative_total()
 
@@ -134,7 +159,7 @@ class AccountService:
             return False
         if account.get("status") in {"禁用", "限流", "异常"}:
             return False
-        return int(account.get("quota") or 0) > 0
+        return not account.get("image_quota_unknown") and int(account.get("quota") or 0) > 0
 
     @classmethod
     def _account_matches_plan_type(cls, account: dict, plan_type: str | None = None) -> bool:
@@ -217,6 +242,7 @@ class AccountService:
             normalized.pop("type", None)
         normalized["type"] = normalized.get("type") or "free"
         normalized["status"] = normalized.get("status") or "正常"
+        normalized["image_quota_unknown"] = normalized.get("quota") is None or bool(normalized.get("image_quota_unknown"))
         normalized["quota"] = max(0, int(normalized.get("quota") if normalized.get("quota") is not None else 0))
         normalized["email"] = normalized.get("email") or None
         normalized["user_id"] = normalized.get("user_id") or None
@@ -229,6 +255,18 @@ class AccountService:
         normalized["limits_progress"] = limits_progress if isinstance(limits_progress, list) else []
         normalized["default_model_slug"] = normalized.get("default_model_slug") or None
         normalized["restore_at"] = normalized.get("restore_at") or None
+        normalized["quota_exhausted_at"] = normalized.get("quota_exhausted_at") or None
+        normalized["next_quota_check_at"] = normalized.get("next_quota_check_at") or None
+        normalized["quota_check_backoff_seconds"] = max(0, int(normalized.get("quota_check_backoff_seconds") or 0))
+        has_quota_cooldown = bool(normalized["quota_exhausted_at"] or normalized["next_quota_check_at"])
+        if not normalized["image_quota_unknown"] and normalized["quota"] > 0:
+            normalized["quota_exhausted_at"] = None
+            normalized["next_quota_check_at"] = None
+            normalized["quota_check_backoff_seconds"] = 0
+        elif normalized["status"] == "正常" and (
+            has_quota_cooldown or not normalized["image_quota_unknown"]
+        ):
+            normalized["status"] = "限流"
         normalized["success"] = int(normalized.get("success") or 0)
         normalized["fail"] = int(normalized.get("fail") or 0)
         normalized["invalid_count"] = int(normalized.get("invalid_count") or 0)
@@ -241,6 +279,54 @@ class AccountService:
         normalized["last_token_refresh_error_at"] = normalized.get("last_token_refresh_error_at") or None
         normalized["created_at"] = normalized.get("created_at") or AccountService._now()
         return normalized
+
+    @classmethod
+    def _next_quota_backoff_seconds(cls, current: dict) -> int:
+        previous = max(0, int(current.get("quota_check_backoff_seconds") or 0))
+        for seconds in cls._QUOTA_CHECK_BACKOFF_SECONDS:
+            if previous < seconds:
+                return seconds
+        return cls._QUOTA_CHECK_BACKOFF_SECONDS[-1]
+
+    @classmethod
+    def _apply_quota_cooldown(cls, current: dict, candidate: dict) -> dict:
+        next_item = dict(candidate)
+        unknown = bool(next_item.get("image_quota_unknown"))
+        quota = max(0, int(next_item.get("quota") or 0))
+        was_exhausted = bool(current.get("quota_exhausted_at") or current.get("next_quota_check_at")) or (
+            current.get("status") == "限流" and int(current.get("quota") or 0) == 0
+        )
+
+        if unknown and not was_exhausted:
+            return next_item
+        if not unknown and quota > 0:
+            if next_item.get("status") == "限流":
+                next_item["status"] = "正常"
+            next_item["quota_exhausted_at"] = None
+            next_item["next_quota_check_at"] = None
+            next_item["quota_check_backoff_seconds"] = 0
+            return next_item
+        if not unknown and quota == 0:
+            next_item["status"] = "限流"
+        if unknown and was_exhausted:
+            next_item["status"] = "限流"
+            next_item["quota"] = 0
+
+        now = datetime.now(timezone.utc)
+        restore_at = cls._parse_time(next_item.get("restore_at"))
+        if restore_at is not None and restore_at > now:
+            jitter_range = cls._QUOTA_RESTORE_JITTER_MAX_SECONDS - cls._QUOTA_RESTORE_JITTER_MIN_SECONDS + 1
+            jitter = cls._QUOTA_RESTORE_JITTER_MIN_SECONDS + secrets.randbelow(jitter_range)
+            next_check = restore_at + timedelta(seconds=jitter)
+            backoff = 0
+        else:
+            backoff = cls._next_quota_backoff_seconds(current)
+            next_check = now + timedelta(seconds=backoff)
+
+        next_item["quota_exhausted_at"] = current.get("quota_exhausted_at") or now.isoformat()
+        next_item["next_quota_check_at"] = next_check.isoformat()
+        next_item["quota_check_backoff_seconds"] = backoff
+        return next_item
 
     @staticmethod
     def _jwt_exp(access_token: str) -> int:
@@ -420,6 +506,7 @@ class AccountService:
             if rotated:
                 self._accounts.pop(old_token, None)
                 self._token_aliases[old_token] = new_token
+                self._image_info_verified_at.pop(old_token, None)
                 old_inflight = int(self._image_inflight.pop(old_token, 0))
                 if old_inflight:
                     self._image_inflight[new_token] = int(self._image_inflight.get(new_token, 0)) + old_inflight
@@ -882,6 +969,20 @@ class AccountService:
             "relogined": 0,
         }
 
+    def refresh_expiring_access_tokens(self, access_tokens: list[str]) -> dict[str, Any]:
+        """Refresh OAuth access tokens without querying account or image quota information."""
+        access_tokens = list(dict.fromkeys(token for token in access_tokens if token))
+        refreshed = 0
+        skipped = 0
+        for token in access_tokens:
+            before = self.resolve_access_token(token)
+            after = self.refresh_access_token(before, event="account-watcher:expiring_access_token")
+            if after != before or (after and not self._token_needs_refresh(after)):
+                refreshed += 1
+            else:
+                skipped += 1
+        return {"refreshed": refreshed, "skipped": skipped, "items": self.list_accounts()}
+
     def list_tokens(self) -> list[str]:
         with self._lock:
             return list(self._accounts)
@@ -905,6 +1006,73 @@ class AccountService:
                and token not in excluded
         ]
 
+    def refresh_image_accounts_on_demand(
+            self,
+            *,
+            access_tokens: list[str],
+            progress_callback: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Refresh relevant image accounts once, with per-token singleflight and cooldown."""
+        requested = list(dict.fromkeys(token for token in access_tokens if token))
+        wait_deadline = time.monotonic() + self._IMAGE_ON_DEMAND_REFRESH_WAIT_SECONDS
+        waited = False
+
+        while True:
+            with self._image_slot_condition:
+                candidates = requested
+                candidates = list(dict.fromkeys(
+                    resolved
+                    for token in candidates
+                    if (resolved := self._resolve_access_token_locked(token)) in self._accounts
+                ))
+                now = time.monotonic()
+                eligible = [
+                    token for token in candidates
+                    if token not in self._image_refresh_inflight
+                    and now - self._image_refresh_last.get(token, float("-inf"))
+                    >= self._IMAGE_ON_DEMAND_REFRESH_COOLDOWN_SECONDS
+                ]
+                if eligible:
+                    self._image_refresh_inflight.update(eligible)
+                    break
+                pending = any(token in self._image_refresh_inflight for token in candidates)
+                remaining = wait_deadline - now
+                if not pending or remaining <= 0:
+                    return {"attempted": 0, "waited": waited, "refreshed": 0, "errors": []}
+                waited = True
+                self._image_slot_condition.wait(timeout=min(remaining, 1.0))
+
+        try:
+            if progress_callback:
+                progress_callback("refreshing_quota")
+            result = self.refresh_accounts(eligible, defer_invalid_removal=False)
+            return {**result, "attempted": len(eligible), "waited": waited}
+        finally:
+            with self._image_slot_condition:
+                refreshed_at = time.monotonic()
+                for token in eligible:
+                    self._image_refresh_inflight.discard(token)
+                    self._image_refresh_last[token] = refreshed_at
+                    resolved = self._resolve_access_token_locked(token)
+                    self._image_refresh_inflight.discard(resolved)
+                    self._image_refresh_last[resolved] = refreshed_at
+                self._image_slot_condition.notify_all()
+
+    def _recently_verified_image_account(self, access_token: str) -> dict[str, Any] | None:
+        with self._lock:
+            resolved = self._resolve_access_token_locked(access_token)
+            verified_at = self._image_info_verified_at.get(resolved)
+            if verified_at is None or time.monotonic() - verified_at > self._IMAGE_REMOTE_INFO_CACHE_SECONDS:
+                return None
+            account = self._accounts.get(resolved)
+            return dict(account) if account is not None else None
+
+    def _record_image_info_verified(self, access_token: str) -> None:
+        with self._lock:
+            resolved = self._resolve_access_token_locked(access_token)
+            if resolved in self._accounts:
+                self._image_info_verified_at[resolved] = time.monotonic()
+
     def _list_available_candidate_tokens(
             self,
             excluded_tokens: set[str] | None = None,
@@ -919,27 +1087,65 @@ class AccountService:
             if int(self._image_inflight.get(token, 0)) < max_concurrency
         ]
 
+    def _image_unavailability_locked(
+        self, plan_type: str | None, source_type: str | None, plan_types: set[str] | tuple[str, ...] | None,
+    ) -> ImageAvailabilityError:
+        # A model mismatch, failed check or unknown limit is not evidence of exhaustion.
+        matching = [
+            item for item in self._accounts.values()
+            if item.get("status") in {"正常", "限流"}
+            and self._account_matches_plan_type(item, plan_type)
+            and self._account_matches_any_plan_type(item, plan_types)
+            and self._account_matches_source_type(item, source_type)
+        ]
+        if any(item.get("image_quota_unknown") for item in matching):
+            return ImageAvailabilityError("quota_unknown")
+        if not matching or any(item["quota"] > 0 for item in matching):
+            return ImageAvailabilityError("image_unavailable")
+
+        # Only advertise a reset time if every relevant limit has a future timestamp.
+        now = time.time()
+        deadlines = []
+        for item in matching:
+            try:
+                reset = datetime.fromisoformat(str(item.get("restore_at")).replace("Z", "+00:00"))
+            except ValueError:
+                return ImageAvailabilityError("insufficient_quota")
+            if reset.tzinfo is None or reset.timestamp() <= now:
+                return ImageAvailabilityError("insufficient_quota")
+            deadlines.append(reset.timestamp())
+        return ImageAvailabilityError("insufficient_quota", min(deadlines))
+
     def _acquire_next_candidate_token(
             self,
+            *,
+            deadline: float,
             excluded_tokens: set[str] | None = None,
             plan_type: str | None = None,
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
+            progress_callback: Callable[[str], None] | None = None,
     ) -> str:
-        with self._image_slot_condition:
-            while True:
+        queued = False
+        while True:
+            with self._image_slot_condition:
                 if not self._list_ready_candidate_tokens(excluded_tokens, plan_type, source_type, plan_types):
-                    raise RuntimeError(
-                        f"no available {plan_type or source_type or ''} image quota".replace("  ", " ").strip()
-                        if plan_type or source_type else "no available image quota"
-                    )
+                    raise self._image_unavailability_locked(plan_type, source_type, plan_types)
                 tokens = self._list_available_candidate_tokens(excluded_tokens, plan_type, source_type, plan_types)
                 if tokens:
                     access_token = tokens[self._index % len(tokens)]
                     self._index += 1
                     self._image_inflight[access_token] = int(self._image_inflight.get(access_token, 0)) + 1
                     return access_token
-                self._image_slot_condition.wait(timeout=1.0)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ImageAvailabilityError("image_busy")
+                if queued or not progress_callback:
+                    self._image_slot_condition.wait(timeout=min(remaining, 1.0))
+                    continue
+            # Progress persistence can block on disk; never perform it under the pool lock.
+            progress_callback("waiting_capacity")
+            queued = True
 
     def release_image_slot(self, access_token: str) -> None:
         if not access_token:
@@ -958,6 +1164,7 @@ class AccountService:
             plan_type: str | None = None,
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
+            progress_callback: Callable[[str], None] | None = None,
     ) -> str:
         """从候选池中获取一个可用的图片生图 token。
 
@@ -966,19 +1173,41 @@ class AccountService:
         """
         max_attempts = 20  # 防止无限循环
         attempted_tokens: set[str] = set()
+        deadline = time.monotonic() + (120 if progress_callback else 10)
+        check_failed = False
         for _attempt in range(max_attempts):
-            access_token = self._acquire_next_candidate_token(
-                excluded_tokens=attempted_tokens,
-                plan_type=plan_type,
-                source_type=source_type,
-                plan_types=plan_types,
-            )
-            attempted_tokens.add(access_token)
             try:
-                account = self.fetch_remote_info(access_token, "get_available_access_token")
-            except Exception:
-                self.release_image_slot(access_token)
-                continue
+                access_token = self._acquire_next_candidate_token(
+                    excluded_tokens=attempted_tokens,
+                    plan_type=plan_type,
+                    source_type=source_type,
+                    plan_types=plan_types,
+                    progress_callback=progress_callback,
+                    deadline=deadline,
+                )
+            except ImageAvailabilityError as exc:
+                if check_failed and exc.code != "image_busy":
+                    raise ImageAvailabilityError("quota_check_failed") from exc
+                raise
+            attempted_tokens.add(access_token)
+            account = self._recently_verified_image_account(access_token)
+            if account is None:
+                if progress_callback:
+                    try:
+                        progress_callback("checking_quota")
+                    except Exception:
+                        self.release_image_slot(access_token)
+                        raise
+                try:
+                    account = self.fetch_remote_info(
+                        access_token,
+                        "get_available_access_token",
+                        defer_invalid_removal=True,
+                    )
+                except Exception:
+                    check_failed = True
+                    self.release_image_slot(access_token)
+                    continue
             # fetch_remote_info 内部可能因 token rotation 导致 access_token 变化，
             # 把新 token 也加入排除列表，防止重复尝试
             resolved = str((account or {}).get("access_token") or "")
@@ -992,10 +1221,10 @@ class AccountService:
             ):
                 return str((account or {}).get("access_token") or access_token)
             self.release_image_slot(access_token)
-        raise RuntimeError(
-            f"no available {plan_type or source_type or ''} image quota (tried {len(attempted_tokens)} tokens)".replace("  ", " ").strip()
-            if plan_type or source_type else f"no available image quota (tried {len(attempted_tokens)} tokens)"
-        )
+        if check_failed:
+            raise ImageAvailabilityError("quota_check_failed")
+        with self._lock:
+            raise self._image_unavailability_locked(plan_type, source_type, plan_types)
 
     def get_text_access_token(
             self,
@@ -1090,6 +1319,20 @@ class AccountService:
                 token
                 for item in self._accounts.values()
                 if item.get("status") == "限流"
+                   and (token := item.get("access_token") or "")
+            ]
+
+    def list_limited_tokens_due(self) -> list[str]:
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            return [
+                token
+                for item in self._accounts.values()
+                if item.get("status") == "限流"
+                   and (
+                       (next_check := self._parse_time(item.get("next_quota_check_at"))) is None
+                       or next_check <= now
+                   )
                    and (token := item.get("access_token") or "")
             ]
 
@@ -1198,6 +1441,7 @@ class AccountService:
             removed = sum(self._accounts.pop(token, None) is not None for token in target_set)
             for token in target_set:
                 self._image_inflight.pop(token, None)
+                self._image_info_verified_at.pop(token, None)
             self._token_aliases = {
                 old: new
                 for old, new in self._token_aliases.items()
@@ -1221,11 +1465,17 @@ class AccountService:
             current = self._accounts.get(access_token)
             if current is None:
                 return None
-            account = self._normalize_account({**current, **updates, "access_token": access_token})
+            candidate = {**current, **updates, "access_token": access_token}
+            if updates.get("quota") is not None and "image_quota_unknown" not in updates:
+                candidate["image_quota_unknown"] = False
+            if "quota" in updates or "image_quota_unknown" in updates:
+                candidate = self._apply_quota_cooldown(current, candidate)
+            account = self._normalize_account(candidate)
             if account is None:
                 return None
             if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts:
                 self._accounts.pop(access_token, None)
+                self._image_info_verified_at.pop(access_token, None)
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})
                 return None
@@ -1317,6 +1567,7 @@ class AccountService:
                     next_item["restore_at"] = next_item.get("restore_at") or None
                 elif next_item.get("status") == "限流":
                     next_item["status"] = "正常"
+                next_item = self._apply_quota_cooldown(current, next_item)
             else:
                 next_item["fail"] = int(next_item.get("fail") or 0) + 1
             account = self._normalize_account(next_item)
@@ -1324,6 +1575,7 @@ class AccountService:
                 return None
             if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts:
                 self._accounts.pop(access_token, None)
+                self._image_info_verified_at.pop(access_token, None)
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})
                 return None
@@ -1378,7 +1630,10 @@ class AccountService:
                     self.remove_invalid_token(active_token, event)
                 raise
         self._record_refresh_success(active_token)
-        return self.update_account(active_token, result)
+        account = self.update_account(active_token, result)
+        if account is not None:
+            self._record_image_info_verified(str(account.get("access_token") or active_token))
+        return account
 
     # ---- 刷新进度追踪 ----
 

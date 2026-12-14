@@ -79,32 +79,43 @@ def sanitize_sub2api_servers(servers: list[dict]) -> list[dict]:
     return [sanitized for server in servers if (sanitized := sanitize_sub2api_server(server)) is not None]
 
 
+def _run_account_watcher_once() -> None:
+    all_limited_tokens = account_service.list_limited_tokens()
+    limited_tokens = account_service.list_limited_tokens_due()
+    normal_tokens = account_service.list_normal_tokens()
+    expiring_tokens = account_service.list_expiring_access_tokens()
+    keepalive_tokens = account_service.list_refresh_token_keepalive_tokens()
+    account_info_tokens = list(dict.fromkeys([*limited_tokens, *normal_tokens]))
+    account_info_token_set = set(account_info_tokens)
+    expiring_only_tokens = [token for token in expiring_tokens if token not in account_info_token_set]
+    expiring_token_set = set(expiring_tokens)
+    keepalive_tokens = [token for token in keepalive_tokens if token not in expiring_token_set]
+
+    if account_info_tokens:
+        print(
+            "[account-watcher] checking "
+            f"{len(limited_tokens)} due limited accounts, "
+            f"{len(all_limited_tokens) - len(limited_tokens)} cooling down, "
+            f"{len(normal_tokens)} normal accounts"
+        )
+        account_service.refresh_accounts(account_info_tokens)
+    if expiring_only_tokens:
+        print(f"[account-watcher] refreshing {len(expiring_only_tokens)} expiring access tokens")
+        account_service.refresh_expiring_access_tokens(expiring_only_tokens)
+    if keepalive_tokens:
+        print(f"[account-watcher] keepalive {len(keepalive_tokens)} refresh tokens")
+        result = account_service.keepalive_refresh_tokens(keepalive_tokens)
+        if result.get("errors"):
+            print(f"[account-watcher] keepalive errors: {result['errors']}")
+
+
 def start_limited_account_watcher(stop_event: Event) -> Thread:
     interval_seconds = config.refresh_account_interval_minute * 60
 
     def worker() -> None:
         while not stop_event.is_set():
             try:
-                limited_tokens = account_service.list_limited_tokens()
-                normal_tokens = account_service.list_normal_tokens()
-                expiring_tokens = account_service.list_expiring_access_tokens()
-                keepalive_tokens = account_service.list_refresh_token_keepalive_tokens()
-                tokens = list(dict.fromkeys([*limited_tokens, *normal_tokens, *expiring_tokens]))
-                expiring_token_set = set(expiring_tokens)
-                keepalive_tokens = [token for token in keepalive_tokens if token not in expiring_token_set]
-                if tokens:
-                    print(
-                        "[account-watcher] checking "
-                        f"{len(limited_tokens)} limited accounts, "
-                        f"{len(normal_tokens)} normal accounts, "
-                        f"{len(expiring_tokens)} expiring access tokens"
-                    )
-                    account_service.refresh_accounts(tokens)
-                if keepalive_tokens:
-                    print(f"[account-watcher] keepalive {len(keepalive_tokens)} refresh tokens")
-                    result = account_service.keepalive_refresh_tokens(keepalive_tokens)
-                    if result.get("errors"):
-                        print(f"[account-watcher] keepalive errors: {result['errors']}")
+                _run_account_watcher_once()
             except Exception as exc:
                 print(f"[account-watcher] fail {exc}")
             stop_event.wait(interval_seconds)

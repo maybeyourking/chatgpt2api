@@ -237,6 +237,7 @@ function taskDataToStoredImage(image: StoredImage, task: ImageTask): StoredImage
       taskStatus: undefined,
       progress: undefined,
       error: task.error || "生成失败",
+      quotaRetryAt: task.error_code === "insufficient_quota" && task.retry_at ? task.retry_at * 1000 : undefined,
       durationMs: task.duration_ms,
     };
   }

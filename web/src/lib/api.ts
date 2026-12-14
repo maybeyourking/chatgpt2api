@@ -22,6 +22,7 @@ export type Account = {
   source_type?: string | null;
   status: AccountStatus;
   quota: number;
+  image_quota_unknown?: boolean;
   email?: string | null;
   user_id?: string | null;
   limits_progress?: Array<{
@@ -31,6 +32,9 @@ export type Account = {
   }>;
   default_model_slug?: string | null;
   restore_at?: string | null;
+  quota_exhausted_at?: string | null;
+  next_quota_check_at?: string | null;
+  quota_check_backoff_seconds?: number;
   success: number;
   fail: number;
   /** 当前图片在途数(正在生成、尚未结束的图片数)。号池空闲时持续 > 0 表示并发槽位泄漏。 */
@@ -295,6 +299,8 @@ export type ImageTask = {
   conversation_id?: string;
   data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string }>;
   error?: string;
+  error_code?: string;
+  retry_at?: number;
   progress?: string;
   elapsed_secs?: number;
   duration_ms?: number;
